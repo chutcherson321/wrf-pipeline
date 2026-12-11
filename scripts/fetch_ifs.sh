@@ -77,49 +77,91 @@ for a, b in merged:
 ' "$1"
 }
 
-for ((f=0; f<=HOURS; f+=6)); do
-  NAME="${DATE}${HH}0000-${f}h-oper-fc.grib2"
-  OUT="$DEST/ifs.${NAME}"
-  [ -s "$OUT" ] && { echo "have $OUT"; continue; }
-  BASE="https://data.ecmwf.int/forecasts/${DATE}/${HH}z/ifs/0p25/oper"
-  URL="$BASE/$NAME"
-  IDXURL="${URL%.grib2}.index"
-  PACKED="$DEST/packed.${NAME}"
+# One attempt at one step: origin ranges -> origin whole file -> AWS mirror.
+# Returns non-zero (never exits) so the caller can back off and go again.
+#
+# Why the caller retries: on 2026-12-10 three IFS preps died in ~60 s each.
+# A single range request to data.ecmwf.int failed, the whole-file request
+# failed ~10 s later, and the AWS mirror answered AWS_ERROR_S3_SLOW_DOWN on
+# its first try -- all three sources refusing at once, i.e. throttling while
+# several lanes' preps pulled the same cycle. Each death cost a planner tick
+# (~1 h) on that lane. A few minutes of backoff is far cheaper.
+fetch_step() {           # $1 NAME  $2 PACKED  -> PACKED holds the wanted fields
+  local NAME="$1" PACKED="$2"
+  local URL="https://data.ecmwf.int/forecasts/${DATE}/${HH}z/ifs/0p25/oper/${NAME}"
+  local IDXURL="${URL%.grib2}.index"
+  local IDX="$DEST/idx.${NAME}.json" PART="$DEST/part.${NAME}"
+  local got_ranges=0 r RANGES NMSG NBYTES NR
   rm -f "$PACKED"
 
-  # The index publishes with its data file, so waiting on it waits on both.
-  echo "fetching $NAME"
-  wait_for_http "$IDXURL" || true
-
-  IDX="$DEST/idx.${NAME}.json"
-  got_ranges=0
-  if curl -sfL --retry 4 --retry-delay 5 --max-time 120 "$IDXURL" -o "$IDX" \
+  # -S keeps -s quiet but prints the HTTP status on failure, so the next
+  # failure log says WHY (429? 403? reset?) -- the 12-10 ones did not.
+  if curl -sSfL --retry 4 --retry-delay 5 --max-time 120 "$IDXURL" -o "$IDX" \
      && RANGES=$(ranges_from_index "$IDX" 2>"$DEST/.idxstat"); then
     read -r NMSG NBYTES < "$DEST/.idxstat" || true
     NR=$(printf '%s\n' "$RANGES" | grep -c .)
     echo "  index: ${NMSG} messages, $(( NBYTES / 1000000 )) MB in ${NR} ranges"
     got_ranges=1
     for r in $RANGES; do
-      if ! curl -sfL --retry 4 --retry-delay 5 --max-time 300 -r "$r" "$URL" >> "$PACKED"; then
+      # Each range lands in its own file and is appended only once whole:
+      # appending curl's stdout straight onto PACKED would duplicate the bytes
+      # a --retry had already written before the connection dropped.
+      if curl -sSfL --retry 4 --retry-delay 5 --max-time 300 -r "$r" "$URL" -o "$PART"; then
+        cat "$PART" >> "$PACKED"
+      else
         echo "  range $r failed — falling back to the whole file" >&2
         got_ranges=0; rm -f "$PACKED"; break
       fi
     done
+    rm -f "$PART"
   else
     echo "  no usable index — falling back to the whole file" >&2
   fi
   rm -f "$IDX" "$DEST/.idxstat"
+  [ "$got_ranges" -eq 1 ] && return 0
 
-  if [ "$got_ranges" -ne 1 ]; then
-    RAW="$DEST/raw.${NAME}"
-    if ! curl -sfL --retry 4 --retry-delay 10 --max-time 600 "$URL" -o "$RAW"; then
-      echo "  origin failed, trying AWS mirror (lags the origin by hours)"
-      aws s3 cp --no-sign-request --region eu-central-1 --only-show-errors \
-        "s3://ecmwf-forecasts/${DATE}/${HH}z/ifs/0p25/oper/${NAME}" "$RAW"
+  local RAW="$DEST/raw.${NAME}"
+  if ! curl -sSfL --retry 4 --retry-delay 10 --max-time 600 "$URL" -o "$RAW"; then
+    echo "  origin failed, trying AWS mirror (lags the origin by hours)"
+    # adaptive mode rate-limits client-side when S3 says SlowDown, rather
+    # than burning the CLI's default 3 attempts in a couple of seconds.
+    if ! AWS_RETRY_MODE=adaptive AWS_MAX_ATTEMPTS=8 \
+         aws s3 cp --no-sign-request --region eu-central-1 --only-show-errors \
+           "s3://ecmwf-forecasts/${DATE}/${HH}z/ifs/0p25/oper/${NAME}" "$RAW"; then
+      rm -f "$RAW"; return 1
     fi
-    grib_copy -w shortName="$WPS_FIELDS" "$RAW" "$PACKED"
-    rm -f "$RAW"
   fi
+  grib_copy -w shortName="$WPS_FIELDS" "$RAW" "$PACKED" || { rm -f "$RAW" "$PACKED"; return 1; }
+  rm -f "$RAW"
+}
+
+# Backoff between whole-step attempts. The waits are in seconds and the last
+# one repeats; FETCH_RETRY_BUDGET (seconds of sleep, per step) caps the total
+# so a real outage still fails inside the prep job's 180 min timeout.
+FETCH_BACKOFF="${FETCH_BACKOFF:-60 120 240 480}"
+FETCH_RETRY_BUDGET="${FETCH_RETRY_BUDGET:-1500}"
+
+for ((f=0; f<=HOURS; f+=6)); do
+  NAME="${DATE}${HH}0000-${f}h-oper-fc.grib2"
+  OUT="$DEST/ifs.${NAME}"
+  [ -s "$OUT" ] && { echo "have $OUT"; continue; }
+  PACKED="$DEST/packed.${NAME}"
+
+  # The index publishes with its data file, so waiting on it waits on both.
+  echo "fetching $NAME"
+  wait_for_http "https://data.ecmwf.int/forecasts/${DATE}/${HH}z/ifs/0p25/oper/${NAME%.grib2}.index" || true
+
+  slept=0; attempt=1; set -- $FETCH_BACKOFF
+  until fetch_step "$NAME" "$PACKED"; do
+    wait_s="${1:-60}"; [ $# -gt 1 ] && shift
+    if [ $(( slept + wait_s )) -gt "$FETCH_RETRY_BUDGET" ]; then
+      echo "::error::$NAME: every source failed ${attempt}x over ${slept}s of backoff" >&2
+      exit 1
+    fi
+    echo "  attempt $attempt failed on every source — backing off ${wait_s}s (throttled?)" >&2
+    sleep "$wait_s"; slept=$(( slept + wait_s )); attempt=$(( attempt + 1 ))
+  done
+  [ "$attempt" -gt 1 ] && echo "  recovered on attempt $attempt after ${slept}s"
 
   grib_set -r -s packingType=grid_simple "$PACKED" "$OUT"
   rm -f "$PACKED"
